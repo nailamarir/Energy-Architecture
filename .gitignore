@@ -1,0 +1,34 @@
+# OS / editor
+.DS_Store
+.vscode/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Data & artifacts (keep small sample only)
+heapo_data/
+data/raw/
+data/processed/
+data/processed_small/
+data/processed_small_nobdm/
+runs/
+outputs/
+data/heapo_15min.csv
+data/heapo_15min_subset.csv
+*.parquet
+*.npz
+*.pt
+*.png
+
+# Large derived datasets stay local
+data/heapo_*.csv
+data/processed_small/
+data/processed_small_nobdm/
+
+# allow small, shareable samples back in (if you want them on GitHub)
+!data/raw/consumption_hourly_small.csv
+!outputs/README.md
+!runs/README.md

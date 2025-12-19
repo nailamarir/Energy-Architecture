@@ -1,0 +1,196 @@
+0) Prereqs
+
+# From repo root
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -U pip
+pip install -r requirements.txt
+
+# Tell Python to find the package modules
+export PYTHONPATH=.
+
+
+1) Data
+Build hourly from HEAPO 15-min
+
+python scripts/make_hourly_energy.py \
+  --in  data/heapo_15min.csv \
+  --out data/raw/consumption_hourly.csv
+
+
+2) Preprocessing (BDM and NoBDM variants)
+2.1 With BDM features
+
+PYTHONPATH=. python -m data.preprocessing \
+  --consumption data/raw/consumption_hourly_small.csv \
+  --out_dir    data/processed_small \
+  --freq h --fill_method linear --normalize zscore \
+  --bdm_features weekday_weekend,lag168 \
+  --window_in 168 --window_out 168 \
+  --val_split 0.10 --test_split 0.10 --seed 42
+
+Outputs: data/processed_small/{train,val,test}.npz (+ manifest).
+
+2.2 Without BDM features
+
+PYTHONPATH=. python -m data.preprocessing \
+  --consumption data/raw/consumption_hourly_small.csv \
+  --out_dir    data/processed_small_nobdm \
+  --freq h --fill_method linear --normalize zscore \
+  --bdm_features none \
+  --window_in 168 --window_out 168 \
+  --val_split 0.10 --test_split 0.10 --seed 42
+
+
+2.3 De-normalization scaler (kW) for plotting
+
+python - <<'PY'
+import numpy as np, pandas as pd, os
+raw = "data/raw/consumption_hourly_small.csv"
+df = pd.read_csv(raw, parse_dates=["timestamp"])
+target_col = "consumption_kwh" if "consumption_kwh" in df.columns else "power_kw"
+y = pd.to_numeric(df[target_col], errors="coerce").dropna().values.astype("float32")
+mu, sd = float(y.mean()), float(y.std())
+os.makedirs("data/processed_small", exist_ok=True)
+np.savez("data/processed_small/scaler_kW.npz", target_mean=mu, target_std=sd)
+print("wrote data/processed_small/scaler_kW.npz", "mean=",mu,"std=",sd)
+PY
+
+2.4 Lifestyle clustering labels
+PYTHONPATH=. python src/data/clustering.py \
+  --features data/processed/features.parquet \
+  --method kmeans --k 3 \
+  --save_csv data/processed/cluster_labels.csv \
+  --seed 42
+
+
+4) Train LSTM
+4.1 BDM model
+PYTHONPATH=. python -m src.experiments.train \
+  --train data/processed_small/train.npz \
+  --val   data/processed_small/val.npz \
+  --out   runs/bdm_lstm_H24_72_168_small \
+  --epochs 30 --batch_size 64 --lr 1e-3 \
+  --horizons 24,72,168 --device auto --seed 42
+
+
+You should see epoch logs and best.pt saved to:
+runs/bdm_lstm_H24_72_168_small/checkpoints/best.pt
+
+
+4.2 NoBDM model
+
+PYTHONPATH=. python -m src.experiments.train \
+  --train data/processed_small_nobdm/train.npz \
+  --val   data/processed_small_nobdm/val.npz \
+  --out   runs/lstm_NoBDM_small \
+  --epochs 30 --batch_size 64 --lr 1e-3 \
+  --horizons 24,72,168 --device auto --seed 42
+
+5) Evaluate models
+5.1 LSTM checkpoints
+
+# With BDM
+PYTHONPATH=. python -m src.experiments.evaluate \
+  --model runs/bdm_lstm_H24_72_168_small/checkpoints/best.pt \
+  --test  data/processed_small/test.npz \
+  --horizons 24,72,168 \
+  --batch_size_eval 512 \
+  --out runs/bdm_lstm_H24_72_168_small/metrics.json
+
+# Without BDM
+PYTHONPATH=. python -m src.experiments.evaluate \
+  --model runs/lstm_NoBDM_small/checkpoints/best.pt \
+  --test  data/processed_small_nobdm/test.npz \
+  --horizons 24,72,168 \
+  --batch_size_eval 512 \
+  --out runs/lstm_NoBDM_small/metrics.json
+
+5.2 Baselines (Persistence, Seasonal Naive, MLP)
+PYTHONPATH=. python -m src.experiments.eval_baselines \
+  --test data/processed_small/test.npz \
+  --horizons 24,72,168 \
+  --out_csv runs/baselines_small.csv
+
+6) Aggregate Table 1 (overall results)
+python - <<'PY'
+import json, pandas as pd
+dfb = pd.read_csv("runs/baselines_small.csv")
+mbdm = json.load(open("runs/bdm_lstm_H24_72_168_small/metrics.json"))
+mnob = json.load(open("runs/lstm_NoBDM_small/metrics.json"))
+def rows(m,n): return [{"Method":n,"Horizon":int(h),"MAE":m[str(h)]["MAE"],"RMSE":m[str(h)]["RMSE"]} for h in (24,72,168)]
+dff = pd.DataFrame(rows(mbdm,"OurFramework_BDM")+rows(mnob,"OurFramework_NoBDM"))
+out = pd.concat([dfb,dff], ignore_index=True).sort_values(["Horizon","Method"])
+out.to_csv("outputs/Table1_overall.csv", index=False)
+print(out.pivot(index="Method", columns="Horizon", values="RMSE").round(4))
+print("→ wrote outputs/Table1_overall.csv")
+PY
+
+
+7) (Optional) Per-cluster Tables 2a / 2b
+
+# With BDM
+PYTHONPATH=. python -m src.experiments.cluster_eval \
+  --npz  data/processed_small/test.npz \
+  --ckpt runs/bdm_lstm_H24_72_168_small/checkpoints/best.pt \
+  --horizons 24,72,168 \
+  --clusters_csv data/processed/cluster_labels.csv \
+  --out_csv outputs/Table2a_per_cluster_BDM.csv
+
+# Without BDM
+PYTHONPATH=. python -m src.experiments.cluster_eval \
+  --npz  data/processed_small_nobdm/test.npz \
+  --ckpt runs/lstm_NoBDM_small/checkpoints/best.pt \
+  --horizons 24,72,168 \
+  --clusters_csv data/processed/cluster_labels.csv \
+  --out_csv outputs/Table2b_per_cluster_NoBDM.csv
+
+
+8) Figures
+
+python - <<'PY'
+import json, pandas as pd, matplotlib.pyplot as plt, os
+os.makedirs("outputs/figs", exist_ok=True)
+dfb=pd.read_csv("runs/baselines_small.csv")
+mbdm=json.load(open("runs/bdm_lstm_H24_72_168_small/metrics.json"))
+mnob=json.load(open("runs/lstm_NoBDM_small/metrics.json"))
+def rows(m,n): return [{"Method":n,"Horizon":int(h),"RMSE":m[str(h)]["RMSE"]} for h in (24,72,168)]
+df=pd.concat([dfb[["Method","Horizon","RMSE"]],
+              pd.DataFrame(rows(mbdm,"OurFramework_BDM")+rows(mnob,"OurFramework_NoBDM"))],
+             ignore_index=True)
+fig=plt.figure()
+for method,g in df.groupby("Method"):
+    g=g.sort_values("Horizon"); plt.plot(g["Horizon"], g["RMSE"], marker="o", label=method)
+plt.xlabel("Forecast horizon (steps)"); plt.ylabel("RMSE (kW)")
+plt.title("RMSE across horizons"); plt.legend(); plt.grid(True, alpha=0.3)
+fig.savefig("outputs/figs/horizon_curve.png", dpi=200, bbox_inches="tight")
+print("→ wrote outputs/figs/horizon_curve.png")
+PY
+
+8.2 Time-series panels (Actual vs OurFramework, ±NoBDM) in kW
+PYTHONPATH=. python -m src.experiments.plot_timeseries_panel \
+  --npz        data/processed_small/test.npz \
+  --npz_nobdm  data/processed_small_nobdm/test.npz \
+  --ckpt_bdm   runs/bdm_lstm_H24_72_168_small/checkpoints/best.pt \
+  --ckpt_nobdm runs/lstm_NoBDM_small/checkpoints/best.pt \
+  --denorm_scaler data/processed_small/scaler_kW.npz \
+  --use_dates --robust_ylim 1.0 \
+  --idx 0 --horizons 24,72,168 \
+  --out outputs/figs/ts_forecast_bdm_vs_nobdm_kw.png
+
+
+
+Run tasks from the repo root:
+
+# one-by-one
+make env
+make prep prep_nbdm
+make train train_nbdm
+make eval eval_nbdm
+make baselines
+make table1
+make figs
+make panel
+
+# or chain them in one command:
+make prep prep_nbdm train train_nbdm eval eval_nbdm baselines table1 figs panel
