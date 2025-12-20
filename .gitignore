@@ -32,3 +32,8 @@ data/processed_small_nobdm/
 !data/raw/consumption_hourly_small.csv
 !outputs/README.md
 !runs/README.md
+
+# Allow output folder results (visualizations, reports)
+!output/*.png
+!output/*.pdf
+!output/*.tex
